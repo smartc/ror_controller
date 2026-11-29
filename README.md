@@ -302,6 +302,10 @@ The `PCB Files/` directory contains v3.0 manufacturing files: schematic, layout,
 
 ## Changelog
 
+### v4.1.2 (2026-11-29)
+- **GPS/PPS dropout tolerance**: PPS stays active through up to 10 s without a validated pulse (was 3 s), and GPS time stays the time source through up to 10 s of stale NMEA (was 5 s). A missed pulse or a late sentence no longer logs "PPS signal lost/restored" or "GPS time lost/restored" every few minutes.
+- During a short PPS gap, time is counted on `esp_timer` from the last validated PPS edge, and the NTP root dispersion grows at 15 µs/s, as in holdover. Previously it counted from the latest raw edge, which could be a rejected, unlabelled pulse.
+
 ### v4.1.1 (2026-10-23)
 - **Both-limits error recovers**: the "both limit switches triggered" error now clears itself once exactly one limit reads triggered (the other stable off for the debounce time), instead of latching until cleared by hand. A park-interlock emergency stop still needs a manual clear.
 - **Log flood fixed**: the both-limits error is raised once, instead of re-running the inverter shutdown (and logging "K1 OFF") every 10 ms tick.
