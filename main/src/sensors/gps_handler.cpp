@@ -106,11 +106,14 @@ static bool gpsFixSeen = false;
 #define NTP_TIMESTAMP_DELTA 2208988800UL
 
 // PPS timing constants
-#define PPS_TIMEOUT_MS 3000            // PPS considered lost if no pulse for 3 seconds
+// Brief PPS/NMEA dropouts (a missed pulse, a late or skipped sentence) are common, so both
+// grace windows ride through ~10 s gaps. Over that span time is extrapolated from the last
+// validated PPS edge on esp_timer: tens of ppm of crystal error is well under 1 ms.
+#define PPS_TIMEOUT_MS 10000           // PPS considered lost if no validated pulse for 10 seconds
 #define PPS_PERIOD_MIN_US 950000       // Minimum valid PPS period (950ms)
 #define PPS_PERIOD_MAX_US 1050000      // Maximum valid PPS period (1050ms)
 #define PPS_NMEA_MAX_AGE_MS 2000       // PPS edge is only labelled from NMEA time this fresh
-#define GPS_FRESH_MS 5000              // GPS time older than this puts the NTP server in holdover
+#define GPS_FRESH_MS 10000             // GPS time older than this drops to the RTC / NTP holdover
 
 // RTC sync and tracking constants
 #define RTC_RESYNC_INTERVAL_US (3600LL * 1000000)  // Rewrite the RTC from PPS hourly
@@ -698,7 +701,7 @@ static uint32_t microsToNTPFraction(unsigned long elapsedMicros) {
 // Get high-resolution NTP timestamp using PPS if available
 // Sets ntpSeconds and ntpFraction; returns true if PPS-disciplined
 static bool getPPSNTPTimestamp(uint32_t* ntpSeconds, uint32_t* ntpFraction) {
-  if (!ppsActive || ppsUnixTimeAtEdge == 0) {
+  if (!ppsActive || ppsAnchorUnix == 0) {
     // No PPS - fall back to second-level accuracy
     uint32_t currentTime = getCurrentUnixTime();
     if (currentTime == 0) return false;
@@ -707,18 +710,12 @@ static bool getPPSNTPTimestamp(uint32_t* ntpSeconds, uint32_t* ntpFraction) {
     return false;
   }
 
-  // Calculate elapsed microseconds since last PPS edge
-  unsigned long nowMicros = micros();
-  unsigned long edgeMicros = ppsLastMicros;  // Read volatile once
-  unsigned long elapsedMicros = nowMicros - edgeMicros;
-
-  // If more than 1 second since PPS edge, the second has rolled over
-  uint32_t extraSeconds = elapsedMicros / 1000000UL;
-  unsigned long fracMicros = elapsedMicros % 1000000UL;
-
-  uint32_t unixTime = ppsUnixTimeAtEdge + extraSeconds;
-  *ntpSeconds = unixTime + NTP_TIMESTAMP_DELTA;
-  *ntpFraction = microsToNTPFraction(fracMicros);
+  // Count from the last *validated* edge on esp_timer. Not ppsLastMicros: the ISR updates
+  // that on every edge, including ones rejected above, which aren't labelled with a second.
+  // Through a dropout (up to PPS_TIMEOUT_MS) the seconds roll over on the local crystal.
+  int64_t elapsed = esp_timer_get_time() - ppsAnchorUs;
+  *ntpSeconds = ppsAnchorUnix + (uint32_t)(elapsed / 1000000) + NTP_TIMESTAMP_DELTA;
+  *ntpFraction = microsToNTPFraction((unsigned long)(elapsed % 1000000));
 
   return true;
 }
@@ -837,7 +834,12 @@ void sendNTPResponse(uint8_t* buffer, int len, IPAddress remoteIP, uint16_t remo
   // grows at 15μs/s (RFC 5905 PHI, above the ESP32 crystal's tolerance) since the last edge/fix
   uint32_t dispersion;
   switch (state) {
-    case NTP_STATE_PPS: dispersion = NTP_DISP_PPS; break;
+    case NTP_STATE_PPS: {
+      // Grows during a short PPS dropout, as in holdover (~0 with pulses arriving)
+      uint64_t ageSec = (uint64_t)((esp_timer_get_time() - ppsAnchorUs) / 1000000);
+      dispersion = NTP_DISP_PPS + (uint32_t)(ageSec * NTP_PHI_PPM * 65536ULL / 1000000ULL);
+      break;
+    }
     case NTP_STATE_GPS: dispersion = NTP_DISP_GPS; break;
     case NTP_STATE_HOLDOVER: {
       uint64_t ageSec = ppsTime ? (uint64_t)((esp_timer_get_time() - ppsAnchorUs) / 1000000) : gpsFixAgeSeconds();
